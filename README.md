@@ -166,6 +166,67 @@ This will:
 
 ## Deploying
 
+Deploying registers the stored snapshot with a running Cartesi Rollups node and deploys the
+application's on-chain contracts. Unlike [building](#building), this requires a live node, a blockchain
+endpoint, and a database.
+
+### Prerequisites
+
+In addition to the [build prerequisites](#prerequisites), deploying and testing require:
+
+- **[`cartesi-rollups-cli`](https://github.com/cartesi/rollups-node)** — the Rollups 2.0 node CLI
+  (e.g. `2.0.0-alpha.12`). The deploy target invokes it as `./cartesi-rollups-cli`, so the binary must
+  sit in this directory. Obtain it either by extracting it from the node's release Debian package
+  (`dpkg-deb -x cartesi-rollups-node-<version>_<arch>.deb out/` →
+  `out/usr/bin/cartesi-rollups-cli`) or by building [`cartesi/rollups-node`](https://github.com/cartesi/rollups-node)
+  from source (`make build-go`). The same package ships `cartesi-rollups-machine-tool`, needed for the
+  [emergency withdrawal](#emergency-path--accounts-drive-withdrawal) test.
+- **A running Cartesi Rollups node stack** — the node itself, a blockchain RPC with the Cartesi v2
+  contracts deployed, and a PostgreSQL database. The simplest option is the devnet bundled with
+  `cartesi/rollups-node` (see [Running a local devnet](#running-a-local-devnet)).
+- **`docker`** and **`docker compose`** — to run that bundled devnet.
+- **`openssl`** and **`jq`** — used by the deploy target and the test helpers.
+
+The CLI reads its connection settings from environment variables. For the bundled devnet they are:
+
+```sh
+# blockchain + database
+export CARTESI_BLOCKCHAIN_HTTP_ENDPOINT=http://localhost:8545
+export CARTESI_BLOCKCHAIN_ID=31337
+export CARTESI_DATABASE_CONNECTION=postgres://postgres:password@localhost:5432/rollupsdb?sslmode=disable
+# signer: default Anvil test mnemonic (account 0)
+export CARTESI_AUTH_MNEMONIC="test test test test test test test test test test test junk"
+# Cartesi v2 contract addresses (fixed in the devnet)
+export CARTESI_CONTRACTS_INPUT_BOX_ADDRESS=0x346B3df038FE9f8380071eC6514D5a83aD143939
+export CARTESI_CONTRACTS_APPLICATION_FACTORY_ADDRESS=0xC549F89cF1ca43eDDECC64Ac2208F4b283B1c483
+export CARTESI_CONTRACTS_SELF_HOSTED_APPLICATION_FACTORY_ADDRESS=0x6145C5996a71a379E030aEb0440df79D60833418
+export CARTESI_CONTRACTS_AUTHORITY_FACTORY_ADDRESS=0x3C1FE01c542a88A523FF6847eD1E26176c8C4ED0
+```
+
+Save these to a file (e.g. `devnet.env`) and `source devnet.env` before running any `cartesi-rollups-cli`
+or `make` command below.
+
+#### Running a local devnet
+
+Clone the node and start its bundled devnet (Anvil + PostgreSQL + node):
+
+```sh
+git clone --branch v2.0.0-alpha.12 https://github.com/cartesi/rollups-node.git
+cd rollups-node
+make devnet           # build the devnet image (Anvil preloaded with Cartesi v2 contracts)
+make image            # build the node image
+docker compose up -d  # start Anvil (:8545), PostgreSQL (:5432), DB migration, node (:10011/:10012)
+```
+
+> The node runs in a container and loads the application snapshot from the path you deploy with. With the
+> default relative path `.cartesi/image`, make it visible to the node container — e.g. add a
+> `compose.override.yaml` bind-mounting this app's `.cartesi/image` to
+> `/var/lib/cartesi-rollups-node/.cartesi/image` (the node's working directory) — otherwise the node
+> cannot load the machine. The snapshot files must be world-readable for the container's `cartesi` user.
+
+### Steps
+
+With the prerequisites in place and `devnet.env` sourced,
 `make deploy-erc20-withdrawal-dapp` deploys the stored image with the **withdrawal configuration** the
 on-chain contracts need to validate accounts-drive proofs:
 
@@ -190,6 +251,119 @@ Override the defaults with environment variables:
 | `APP`                                             | Application name                         |
 | `GUARDIAN`                                         | Address allowed to foreclose             |
 | `CARTESI_DEVNET_WITHDRAWAL_OUTPUT_BUILDER_ADDRESS` | Withdrawal output builder contract       |
+
+## Testing
+
+With the snapshot [built](#building), the app [deployed](#deploying), and `devnet.env` sourced, you can
+exercise both withdrawal paths described in the [input model](#input-model). All commands run from this
+directory. The examples use Anvil account 0
+(`0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`) as the user:
+
+```sh
+export ACCOUNT=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+```
+
+### Funding a wallet
+
+Deposits pull ERC-20 tokens from the user's wallet, so mint some test tokens first. The devnet ships a
+mintable `TestFungibleToken`; mint with `cast` (Foundry) against Anvil:
+
+```sh
+TOKEN=0x88A2120B7068E78692C8fd12E751d610B6377E4d
+cast send --rpc-url http://localhost:8545 --unlocked --from $ACCOUNT $TOKEN "mint(uint256)" 1000000
+```
+
+> If Foundry is not installed on the host, run `cast` inside the devnet image, which bundles it:
+> `docker exec <devnet-container> cast send ...`.
+
+### Happy path — deposit, withdraw, voucher
+
+This is the **voucher-based** path that depends on a live, honest node.
+
+1. **Deposit** 1000 tokens through the ERC-20 Portal (`--approve` sets the allowance first):
+
+   ```sh
+   ./cartesi-rollups-cli deposit erc20 erc20-withdrawal-dapp \
+     --portal 0x22E57511C30CcE6CDaa742E13CE3b774fDC663b1 \
+     --token  0x88A2120B7068E78692C8fd12E751d610B6377E4d \
+     --amount 1000 --approve --yes
+   ```
+
+2. **Check the balance** with an inspect query. The node reads inputs from *finalized* blocks, so allow a
+   few seconds on Anvil for the deposit to be processed:
+
+   ```sh
+   curl -s http://localhost:10012/inspect/erc20-withdrawal-dapp --data-binary "balance $ACCOUNT"
+   ```
+
+   Decode the hex `payload` of the returned report to read
+   `{"type":"erc20_balance",…,"found":true,"balance":"1000"}`.
+
+3. **Withdraw** 250 tokens. The payload is the 9-byte form `0x01` + amount as a big-endian `uint64`
+   (`250` = `0x00000000000000fa`):
+
+   ```sh
+   ./cartesi-rollups-cli send erc20-withdrawal-dapp 0x0100000000000000fa --hex --yes
+   ```
+
+   The machine debits the balance (→ `750`) and emits an ERC-20 `transfer` **voucher**.
+
+4. **Execute the voucher** once its epoch settles, to move the 250 tokens on-chain:
+
+   ```sh
+   ./cartesi-rollups-cli read outputs erc20-withdrawal-dapp          # find the voucher's index
+   ./cartesi-rollups-cli execute erc20-withdrawal-dapp <index> --yes
+   ```
+
+### Emergency path — accounts-drive withdrawal
+
+This is the path the application [exists to demonstrate](#why-this-exists): recovering funds **after
+foreclosure**, directly from the contracts, with **no live node**. It uses
+`cartesi-rollups-machine-tool` to regenerate the proofs from public chain state. The node's
+[`scripts/withdrawal-lifecycle`](https://github.com/cartesi/rollups-node/blob/v2.0.0-alpha.12/scripts/withdrawal-lifecycle)
+helper wraps the same steps.
+
+1. **Foreclose** the app as the configured guardian (Anvil account index 1 by default):
+
+   ```sh
+   CARTESI_AUTH_MNEMONIC_ACCOUNT_INDEX=1 \
+     ./cartesi-rollups-cli foreclose erc20-withdrawal-dapp --yes
+   ```
+
+2. **Generate the proofs** from a replay of the last settled (`CLAIM_ACCEPTED`) epoch. The machine tool
+   replays accepted inputs into a snapshot, then emits a drive-root proof and a per-account proof:
+
+   ```sh
+   # find the latest accepted epoch index, then set EPOCH to it
+   ./cartesi-rollups-cli read epochs erc20-withdrawal-dapp --status CLAIM_ACCEPTED --limit 1 --descending
+
+   cartesi-rollups-machine-tool replay --template .cartesi/image \
+     --application erc20-withdrawal-dapp --to-epoch $EPOCH --store snapshot-$EPOCH
+
+   cartesi-rollups-machine-tool prove accounts-drive --snapshot snapshot-$EPOCH \
+     --accounts-drive-start-index \
+       "$(jq -r '.config.flash_drive[]|select(.length==4194304)|(.start/4194304|floor)' .cartesi/image/config.json)" \
+     --log2-max-num-of-accounts 17 --log2-leaves-per-account 0 \
+     --account $ACCOUNT \
+     --out-drive-root-proof drive-root-proof.json \
+     --out-withdraw-proof  withdraw-proof.json
+   ```
+
+3. **Anchor the accounts-drive root** on-chain (done once per foreclosed app; permissionless):
+
+   ```sh
+   ./cartesi-rollups-cli prove-drive-root erc20-withdrawal-dapp --proof-file drive-root-proof.json --yes
+   ```
+
+4. **Withdraw** the account's funds straight from the contract using its proof:
+
+   ```sh
+   ./cartesi-rollups-cli withdraw erc20-withdrawal-dapp --proof-file withdraw-proof.json --yes
+   ```
+
+   The account's recorded balance is transferred from the application contract to the address encoded in
+   the proof — no voucher and no node required, proving the [self-sovereign](#why-this-exists) custody
+   guarantee.
 
 ## Continuous integration
 
