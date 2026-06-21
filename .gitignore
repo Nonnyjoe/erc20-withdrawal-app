@@ -1,3 +1,6 @@
 .*
 !.gitignore
 !.github
+
+# Cartesi rollups CLI binary
+cartesi-rollups-cli
